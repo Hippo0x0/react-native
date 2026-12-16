@@ -24,6 +24,8 @@ class StateWrapperImpl : public jni::HybridClass<StateWrapperImpl, StateWrapper>
 
   static void registerNatives();
 
+  ~StateWrapperImpl() override;
+
   jni::local_ref<JReadableMapBuffer::jhybridobject> getStateMapBufferDataImpl();
   jni::local_ref<ReadableNativeMap::jhybridobject> getStateDataImpl();
   jni::local_ref<jobject> getStateDataReferenceImpl();

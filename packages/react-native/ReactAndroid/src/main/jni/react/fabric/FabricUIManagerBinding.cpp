@@ -26,13 +26,168 @@
 #include <react/renderer/core/EventEmitter.h>
 #include <react/renderer/core/conversions.h>
 #include <react/renderer/imagemanager/ImageFetcher.h>
+#include <react/renderer/mounting/SpeculativePreDiff.h>
 #include <react/renderer/scheduler/Scheduler.h>
 #include <react/renderer/scheduler/SchedulerDelegate.h>
 #include <react/renderer/scheduler/SchedulerToolbox.h>
 #include <react/renderer/uimanager/primitives.h>
 #include <react/utils/ContextContainer.h>
 
+#include <pthread.h>
+#include <sys/resource.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <optional>
+#include <thread>
+
 namespace facebook::react {
+
+namespace {
+
+class AndroidSpeculativeDiffWorker {
+ public:
+  static constexpr size_t kMinOffloadMutations = 16;
+  static constexpr std::chrono::microseconds kPreDiffCoalesceDelay{1500};
+
+  static AndroidSpeculativeDiffWorker& instance() {
+    static auto* worker = new AndroidSpeculativeDiffWorker();
+    return *worker;
+  }
+
+  void enqueuePreDiff(
+      std::shared_ptr<const MountingCoordinator> coordinator) {
+    if (!coordinator) {
+      return;
+    }
+    const auto readyAt =
+        std::chrono::steady_clock::now() + kPreDiffCoalesceDelay;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (const auto& pending : preDiffQueue_) {
+        if (pending.coordinator.get() == coordinator.get()) {
+          return;
+        }
+      }
+      preDiffQueue_.push_back(PreDiffTask{std::move(coordinator), readyAt});
+    }
+    cv_.notify_one();
+  }
+
+  void enqueueExecuteMount(
+      std::shared_ptr<FabricMountingManager> mountingManager,
+      MountingTransaction&& transaction) {
+    if (!mountingManager) {
+      return;
+    }
+    inFlightExecuteMountsAtomic_.fetch_add(1, std::memory_order_acq_rel);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      inFlightExecuteMounts_++;
+      mountQueue_.push_back(
+          MountTask{std::move(mountingManager), std::move(transaction)});
+    }
+    cv_.notify_one();
+  }
+
+  bool hasInFlightExecuteMounts() const noexcept {
+    return inFlightExecuteMountsAtomic_.load(std::memory_order_acquire) > 0;
+  }
+
+  void drainExecuteMounts() {
+    if (!hasInFlightExecuteMounts()) {
+      return;
+    }
+    std::unique_lock<std::mutex> lock(mutex_);
+    drainCv_.wait(lock, [this]() { return inFlightExecuteMounts_ == 0; });
+  }
+
+ private:
+  struct PreDiffTask {
+    std::shared_ptr<const MountingCoordinator> coordinator;
+    std::chrono::steady_clock::time_point readyAt;
+  };
+
+  struct MountTask {
+    std::shared_ptr<FabricMountingManager> mountingManager;
+    MountingTransaction transaction;
+  };
+
+  AndroidSpeculativeDiffWorker() {
+    worker_ = std::thread([this]() {
+      pthread_setname_np(pthread_self(), "rn-spec-diff");
+      setpriority(PRIO_PROCESS, 0, -8);
+      jni::ThreadScope::WithClassLoader([this]() { run(); });
+    });
+    worker_.detach();
+  }
+
+  void run() {
+    for (;;) {
+      std::optional<MountTask> mountTask;
+      std::shared_ptr<const MountingCoordinator> preDiffCoord;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+          if (!mountQueue_.empty()) {
+            mountTask.emplace(std::move(mountQueue_.front()));
+            mountQueue_.pop_front();
+            break;
+          }
+          if (!preDiffQueue_.empty()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (preDiffQueue_.front().readyAt <= now) {
+              preDiffCoord = std::move(preDiffQueue_.front().coordinator);
+              preDiffQueue_.pop_front();
+              break;
+            }
+            const auto deadline = preDiffQueue_.front().readyAt;
+            cv_.wait_until(
+                lock, deadline, [this]() { return !mountQueue_.empty(); });
+            continue;
+          }
+          cv_.wait(lock, [this]() {
+            return !mountQueue_.empty() || !preDiffQueue_.empty();
+          });
+        }
+      }
+
+      if (mountTask.has_value()) {
+        TraceSection s("FabricUIManagerBinding::offloadExecuteMount");
+        mountTask->mountingManager->executeMount(
+            mountTask->transaction, /* synchronous = */ false);
+        mountTask.reset();
+        bool notifyDrain = false;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          if (inFlightExecuteMounts_ > 0) {
+            inFlightExecuteMounts_--;
+          }
+          notifyDrain = (inFlightExecuteMounts_ == 0);
+        }
+        inFlightExecuteMountsAtomic_.fetch_sub(1, std::memory_order_acq_rel);
+        if (notifyDrain) {
+          drainCv_.notify_all();
+        }
+      } else if (preDiffCoord) {
+        SpeculativePreDiff::preDiffLatestRevision(
+            *preDiffCoord, /* canSkipEmptyWake = */ false);
+      }
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::condition_variable drainCv_;
+  std::deque<MountTask> mountQueue_;
+  std::deque<PreDiffTask> preDiffQueue_;
+  size_t inFlightExecuteMounts_{0};
+  std::atomic<uint32_t> inFlightExecuteMountsAtomic_{0};
+  std::thread worker_;
+};
+
+} // namespace
 
 void FabricUIManagerBinding::initHybrid(jni::alias_ref<jhybridobject> jobj) {
   setCxxInstance(jobj);
@@ -114,6 +269,10 @@ void FabricUIManagerBinding::reportMount(SurfaceId surfaceId) {
   auto scheduler = getScheduler();
   if (!scheduler) {
     LOG(ERROR) << "FabricUIManagerBinding::reportMount: scheduler disappeared";
+    return;
+  }
+  if (auto uiManager = scheduler->getUIManager();
+      uiManager && !SpeculativePreDiff::needsReportMount(*uiManager)) {
     return;
   }
   scheduler->reportMount(surfaceId);
@@ -429,6 +588,7 @@ void FabricUIManagerBinding::startSurfaceWithConstraints(
 // Used by non-bridgeless+Fabric
 void FabricUIManagerBinding::stopSurface(jint surfaceId) {
   TraceSection s("FabricUIManagerBinding::stopSurface");
+  AndroidSpeculativeDiffWorker::instance().drainExecuteMounts();
   if (enableFabricLogs_) {
     LOG(WARNING)
         << "FabricUIManagerBinding::stopSurface() was called (address: " << this
@@ -472,6 +632,7 @@ void FabricUIManagerBinding::stopSurfaceWithSurfaceHandler(
     jni::alias_ref<SurfaceHandlerBinding::jhybridobject>
         surfaceHandlerBinding) {
   TraceSection s("FabricUIManagerBinding::stopSurfaceWithSurfaceHandler");
+  AndroidSpeculativeDiffWorker::instance().drainExecuteMounts();
   const auto& surfaceHandler =
       surfaceHandlerBinding->cthis()->getSurfaceHandler();
   if (enableFabricLogs_) {
@@ -637,6 +798,7 @@ void FabricUIManagerBinding::installFabricUIManager(
 }
 
 void FabricUIManagerBinding::uninstallFabricUIManager() {
+  AndroidSpeculativeDiffWorker::instance().drainExecuteMounts();
   if (enableFabricLogs_) {
     LOG(WARNING)
         << "FabricUIManagerBinding::uninstallFabricUIManager() was called (address: "
@@ -667,6 +829,18 @@ void FabricUIManagerBinding::schedulerDidFinishTransaction(
   if (ReactNativeFeatureFlags::enableAccumulatedUpdatesInRawPropsAndroid()) {
     // We don't do anything here. We will pull the transaction in
     // `schedulerShouldRenderTransactions`.
+    if (mountingCoordinator && SpeculativePreDiff::isActivelyScrolling() &&
+        SpeculativePreDiff::tryClaimPreDiff(*mountingCoordinator)) {
+      AndroidSpeculativeDiffWorker::instance().enqueuePreDiff(
+          mountingCoordinator);
+    }
+  } else if (ReactNativeFeatureFlags::
+                 enableMountingCoordinatorPullModelAndroid()) {
+    if (mountingCoordinator && SpeculativePreDiff::isActivelyScrolling() &&
+        SpeculativePreDiff::tryClaimPreDiff(*mountingCoordinator)) {
+      AndroidSpeculativeDiffWorker::instance().enqueuePreDiff(
+          mountingCoordinator);
+    }
   } else {
     // We shouldn't be pulling the transaction here (which triggers diffing of
     // the trees to determine the mutations to run on the host platform),
@@ -731,6 +905,11 @@ void FabricUIManagerBinding::schedulerShouldRenderTransactions(
       }
       pullable = mountingCoordinator;
     }
+    if (mountingCoordinator && SpeculativePreDiff::isActivelyScrolling() &&
+        SpeculativePreDiff::tryClaimPreDiff(*mountingCoordinator)) {
+      AndroidSpeculativeDiffWorker::instance().enqueuePreDiff(
+          mountingCoordinator);
+    }
     mountingManager->onTransactionAvailable(surfaceId);
   } else if (ReactNativeFeatureFlags::
                  enableAccumulatedUpdatesInRawPropsAndroid()) {
@@ -738,7 +917,16 @@ void FabricUIManagerBinding::schedulerShouldRenderTransactions(
         /* willPerformAsynchronously = */ true);
     if (mountingTransaction.has_value()) {
       auto transaction = std::move(*mountingTransaction);
-      mountingManager->executeMount(transaction);
+      auto& worker = AndroidSpeculativeDiffWorker::instance();
+      if (SpeculativePreDiff::isActivelyScrolling() &&
+          (worker.hasInFlightExecuteMounts() ||
+           transaction.getMutations().size() >=
+               AndroidSpeculativeDiffWorker::kMinOffloadMutations)) {
+        worker.enqueueExecuteMount(mountingManager, std::move(transaction));
+      } else {
+        worker.drainExecuteMounts();
+        mountingManager->executeMount(transaction);
+      }
     }
   } else {
     std::vector<MountingTransaction> pendingTransactions;
@@ -757,8 +945,21 @@ void FabricUIManagerBinding::schedulerShouldRenderTransactions(
       pendingTransactions_.swap(pendingTransactions);
     }
 
+    auto& worker = AndroidSpeculativeDiffWorker::instance();
+    const bool canOffload = SpeculativePreDiff::isActivelyScrolling();
+    if (!canOffload) {
+      worker.drainExecuteMounts();
+    }
     for (auto& transaction : pendingTransactions) {
-      mountingManager->executeMount(transaction);
+      if (canOffload &&
+          (worker.hasInFlightExecuteMounts() ||
+           transaction.getMutations().size() >=
+               AndroidSpeculativeDiffWorker::kMinOffloadMutations)) {
+        worker.enqueueExecuteMount(mountingManager, std::move(transaction));
+      } else {
+        worker.drainExecuteMounts();
+        mountingManager->executeMount(transaction);
+      }
     }
   }
 }
@@ -816,6 +1017,7 @@ void FabricUIManagerBinding::schedulerDidDispatchCommand(
   if (!mountingManager) {
     return;
   }
+  AndroidSpeculativeDiffWorker::instance().drainExecuteMounts();
   mountingManager->dispatchCommand(shadowView, commandName, args);
 }
 
@@ -827,6 +1029,7 @@ void FabricUIManagerBinding::schedulerDidSendAccessibilityEvent(
   if (!mountingManager) {
     return;
   }
+  AndroidSpeculativeDiffWorker::instance().drainExecuteMounts();
   mountingManager->sendAccessibilityEvent(shadowView, eventType);
 }
 
