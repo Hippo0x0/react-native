@@ -32,6 +32,7 @@
 #import <react/renderer/components/image/ImageComponentDescriptor.h>
 #import <react/renderer/components/text/BaseTextProps.h>
 #import <react/renderer/imagemanager/ImageManager.h>
+#import <react/renderer/mounting/SpeculativePreDiff.h>
 #import <react/renderer/runtimescheduler/RuntimeScheduler.h>
 #import <react/renderer/scheduler/SchedulerToolbox.h>
 #import <react/utils/ContextContainer.h>
@@ -127,6 +128,15 @@ class ReactRevisionMergeRunLoopObserverDelegate final : public RunLoopObserver::
   }
 
   return self;
+}
+
+- (void)dealloc
+{
+  std::unique_lock lock(_observerListMutex);
+  if (!_observers.empty()) {
+    SpeculativePreDiff::setPlatformMountObserverDelta(-static_cast<int>(_observers.size()));
+    _observers.clear();
+  }
 }
 
 - (RCTMountingManager *)mountingManager
@@ -445,6 +455,7 @@ class ReactRevisionMergeRunLoopObserverDelegate final : public RunLoopObserver::
 {
   std::unique_lock lock(_observerListMutex);
   _observers.push_back(observer);
+  facebook::react::SpeculativePreDiff::setPlatformMountObserverDelta(1);
 }
 #pragma clang diagnostic pop
 
@@ -455,6 +466,7 @@ class ReactRevisionMergeRunLoopObserverDelegate final : public RunLoopObserver::
       std::find(_observers.begin(), _observers.end(), observer);
   if (it != _observers.end()) {
     _observers.erase(it);
+    facebook::react::SpeculativePreDiff::setPlatformMountObserverDelta(-1);
   }
 }
 
@@ -495,11 +507,14 @@ class ReactRevisionMergeRunLoopObserverDelegate final : public RunLoopObserver::
 
   RCTScheduler *scheduler = [self scheduler];
   if (scheduler) {
-    // Notify mount when the effects are visible and prevent mount hooks to
-    // delay paint.
-    dispatch_async(dispatch_get_main_queue(), ^{
-      [scheduler reportMount:rootTag];
-    });
+    auto uiManager = scheduler.uiManager;
+    if (!uiManager || facebook::react::SpeculativePreDiff::needsReportMount(*uiManager)) {
+      // Notify mount when the effects are visible and prevent mount hooks to
+      // delay paint.
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [scheduler reportMount:rootTag];
+      });
+    }
   }
 }
 

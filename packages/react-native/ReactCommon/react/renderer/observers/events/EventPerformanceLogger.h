@@ -14,6 +14,7 @@
 #include <react/renderer/runtimescheduler/RuntimeSchedulerEventTimingDelegate.h>
 #include <react/renderer/uimanager/UIManagerMountHook.h>
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -47,6 +48,11 @@ class EventPerformanceLogger : public EventLogger,
 
   void shadowTreeDidMount(const RootShadowNode::Shared &rootShadowNode, HighResTimeStamp mountTime) noexcept override;
 
+  bool hasWaitingForMountEvents() const noexcept
+  {
+    return waitingForMountCount_.load(std::memory_order_acquire) > 0;
+  }
+
  private:
   struct EventEntry {
     std::string_view name;
@@ -78,6 +84,7 @@ class EventPerformanceLogger : public EventLogger,
   std::weak_ptr<PerformanceEntryReporter> performanceEntryReporter_;
 
   EventTag sCurrentEventTag_{EMPTY_EVENT_TAG};
+  std::atomic<uint32_t> waitingForMountCount_{0};
 
   EventTag createEventTag();
 };

@@ -15,6 +15,8 @@
 #include <react/renderer/core/PropsParserContext.h>
 #include <react/renderer/core/ShadowNodeFragment.h>
 #include <react/renderer/leakchecker/LeakChecker.h>
+#include <react/renderer/mounting/SpeculativePreDiff.h>
+#include <react/renderer/observers/events/EventPerformanceLogger.h>
 #include <react/renderer/uimanager/AppRegistryBinding.h>
 #include <react/renderer/uimanager/UIManagerBinding.h>
 #include <react/renderer/uimanager/UIManagerCommitHook.h>
@@ -27,6 +29,9 @@
 #include <utility>
 
 namespace {
+std::atomic<uint32_t> gTotalExternalMountHooks{0};
+std::atomic<int32_t> gPlatformMountObserverCount{0};
+
 std::unique_ptr<facebook::react::LeakChecker> constructLeakCheckerIfNeeded(
     const facebook::react::RuntimeExecutor& runtimeExecutor) {
 #ifdef REACT_NATIVE_DEBUG
@@ -57,6 +62,11 @@ UIManager::UIManager(
               shadowTreeRegistry_)) {}
 
 UIManager::~UIManager() {
+  uint32_t remaining =
+      externalMountHookCount_.exchange(0, std::memory_order_acq_rel);
+  if (remaining > 0) {
+    gTotalExternalMountHooks.fetch_sub(remaining, std::memory_order_acq_rel);
+  }
   LOG(WARNING) << "UIManager::~UIManager() was called (address: " << this
                << ").";
 }
@@ -627,6 +637,13 @@ void UIManager::registerMountHook(UIManagerMountHook& mountHook) {
       std::find(mountHooks_.begin(), mountHooks_.end(), &mountHook) ==
       mountHooks_.end());
   mountHooks_.push_back(&mountHook);
+  if (const auto* eventLogger =
+          dynamic_cast<const EventPerformanceLogger*>(&mountHook)) {
+    eventPerformanceLoggerHook_ = eventLogger;
+  } else {
+    externalMountHookCount_.fetch_add(1, std::memory_order_acq_rel);
+    gTotalExternalMountHooks.fetch_add(1, std::memory_order_acq_rel);
+  }
 }
 
 void UIManager::unregisterMountHook(UIManagerMountHook& mountHook) {
@@ -634,6 +651,12 @@ void UIManager::unregisterMountHook(UIManagerMountHook& mountHook) {
   auto iterator = std::find(mountHooks_.begin(), mountHooks_.end(), &mountHook);
   react_native_assert(iterator != mountHooks_.end());
   mountHooks_.erase(iterator);
+  if (dynamic_cast<const EventPerformanceLogger*>(&mountHook) != nullptr) {
+    eventPerformanceLoggerHook_ = nullptr;
+  } else {
+    externalMountHookCount_.fetch_sub(1, std::memory_order_acq_rel);
+    gTotalExternalMountHooks.fetch_sub(1, std::memory_order_acq_rel);
+  }
 }
 
 #pragma mark - ShadowTreeDelegate
@@ -690,6 +713,9 @@ void UIManager::shadowTreeDidCommit(
 }
 
 void UIManager::reportMount(SurfaceId surfaceId) const {
+  if (!SpeculativePreDiff::needsReportMount(*this)) {
+    return;
+  }
   TraceSection s("UIManager::reportMount");
 
   auto time = HighResTimeStamp::now();
@@ -804,6 +830,31 @@ void UIManager::addOnSurfaceStartCallback(
   if (delegate_ != nullptr) {
     delegate_->uiManagerShouldAddOnSurfaceStartCallback(std::move(callback));
   }
+}
+
+bool SpeculativePreDiff::needsReportMount(const UIManager& uiManager) noexcept {
+  if (uiManager.externalMountHookCount_.load(std::memory_order_acquire) > 0) {
+    return true;
+  }
+  std::shared_lock lock(uiManager.mountHookMutex_);
+  const auto* logger = uiManager.eventPerformanceLoggerHook_;
+  return logger != nullptr && logger->hasWaitingForMountEvents();
+}
+
+bool SpeculativePreDiff::hasAnyActiveMountObservers() noexcept {
+  return gTotalExternalMountHooks.load(std::memory_order_acquire) > 0;
+}
+
+void SpeculativePreDiff::setPlatformMountObserverDelta(int delta) noexcept {
+  int32_t prev =
+      gPlatformMountObserverCount.fetch_add(delta, std::memory_order_acq_rel);
+  if (prev + delta < 0) {
+    gPlatformMountObserverCount.store(0, std::memory_order_release);
+  }
+}
+
+bool SpeculativePreDiff::hasPlatformMountObservers() noexcept {
+  return gPlatformMountObserverCount.load(std::memory_order_acquire) > 0;
 }
 
 } // namespace facebook::react

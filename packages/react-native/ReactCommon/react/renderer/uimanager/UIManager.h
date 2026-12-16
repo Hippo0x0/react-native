@@ -26,6 +26,7 @@
 #include <react/renderer/uimanager/UIManagerNativeAnimatedDelegate.h>
 #include <react/renderer/uimanager/UIManagerViewTransitionDelegate.h>
 #include <react/renderer/uimanager/primitives.h>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <shared_mutex>
@@ -35,6 +36,7 @@
 
 namespace facebook::react {
 
+class EventPerformanceLogger;
 class LazyShadowTreeRevisionConsistencyManager;
 class LeakChecker;
 class ShadowTreeRevisionConsistencyManager;
@@ -236,6 +238,7 @@ class UIManager final : public ShadowTreeDelegate {
   friend class UIManagerBinding;
   friend class Scheduler;
   friend class SurfaceHandler;
+  friend struct SpeculativePreDiff;
 
   /**
    * Configure a LayoutAnimation to happen on the next commit.
@@ -266,6 +269,8 @@ class UIManager final : public ShadowTreeDelegate {
 
   mutable std::shared_mutex mountHookMutex_;
   mutable std::vector<UIManagerMountHook *> mountHooks_;
+  const EventPerformanceLogger *eventPerformanceLoggerHook_{nullptr};
+  std::atomic<uint32_t> externalMountHookCount_{0};
 
   std::unique_ptr<LeakChecker> leakChecker_;
 

@@ -13,8 +13,15 @@ namespace facebook::react::LowPriorityExecutor {
 
 void execute(std::function<void()> &&workItem)
 {
+  static dispatch_queue_t reaperQueue = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    dispatch_queue_attr_t attr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    reaperQueue = dispatch_queue_create("com.facebook.react.fabric.lowPriorityReaper", attr);
+  });
   std::function<void()> localWorkItem = std::move(workItem);
-  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+  dispatch_async(reaperQueue, ^{
     localWorkItem();
   });
 }

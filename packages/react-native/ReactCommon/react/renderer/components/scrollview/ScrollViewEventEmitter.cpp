@@ -7,9 +7,12 @@
 
 #include "ScrollViewEventEmitter.h"
 
+#include <react/renderer/mounting/SpeculativePreDiff.h>
+
 namespace facebook::react {
 
 void ScrollViewEventEmitter::onScroll(const ScrollEvent& scrollEvent) const {
+  SpeculativePreDiff::noteScrollActivity();
   dispatchUniqueEvent("scroll", std::make_shared<ScrollEvent>(scrollEvent));
 }
 
@@ -21,6 +24,7 @@ void ScrollViewEventEmitter::onScrollToTop(
 
 void ScrollViewEventEmitter::onScrollBeginDrag(
     const ScrollEvent& scrollEvent) const {
+  SpeculativePreDiff::noteScrollActivity();
   dispatchScrollViewEvent("scrollBeginDrag", scrollEvent);
 }
 

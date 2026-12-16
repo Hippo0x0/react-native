@@ -20,7 +20,9 @@
 #import <react/renderer/core/LayoutableShadowNode.h>
 #import <react/renderer/core/RawProps.h>
 #import <react/renderer/mounting/TelemetryController.h>
+#import <react/renderer/mounting/SpeculativePreDiff.h>
 #import <react/utils/FollyConvert.h>
+#include <atomic>
 
 #import <React/RCTComponentViewProtocol.h>
 #import <React/RCTComponentViewRegistry.h>
@@ -145,13 +147,28 @@ static void RCTPerformMountInstructions(
   RCTMountingTransactionObserverCoordinator _observerCoordinator;
   BOOL _transactionInFlight;
   BOOL _followUpTransactionRequired;
+  std::atomic<uint32_t> _inFlightPreDiffCount;
+  NSUInteger _consecutivePreDiffYields;
   std::shared_ptr<const ContextContainer> _contextContainer;
+}
+
+static dispatch_queue_t RCTSpeculativeDiffQueue(void)
+{
+  static dispatch_queue_t speculativeDiffQueue = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    dispatch_queue_attr_t attr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    speculativeDiffQueue = dispatch_queue_create("com.facebook.react.fabric.speculativeDiff", attr);
+  });
+  return speculativeDiffQueue;
 }
 
 - (instancetype)init
 {
   if (self = [super init]) {
     _componentViewRegistry = [RCTComponentViewRegistry new];
+    _inFlightPreDiffCount.store(0, std::memory_order_relaxed);
   }
 
   return self;
@@ -202,10 +219,71 @@ static void RCTPerformMountInstructions(
     return;
   }
 
-  RCTExecuteOnMainQueue(^{
-    RCTAssertMainQueue();
-    [self initiateTransaction:*mountingCoordinator];
-  });
+  // Runtime-adaptive 2<->3 thread dispatch:
+  // - First-screen (C) and stationary interactions (R): stay on the direct
+  //   2-thread JS -> MainQueue path for minimum latency (0 extra thread hop).
+  // - Active scrolling (F): offload `calculateShadowViewMutations()` onto the
+  //   dedicated USER_INTERACTIVE serial DiffQueue before waking MainQueue.
+  // - Strict FIFO: if an earlier Pre-Diff is still in flight at scroll tail,
+  //   drain through DiffQueue so transactions never overtake each other.
+  if (!SpeculativePreDiff::isActivelyScrolling()) {
+    if (_inFlightPreDiffCount.load(std::memory_order_acquire) > 0) {
+      __weak RCTMountingManager *weakSelf = self;
+      dispatch_async(RCTSpeculativeDiffQueue(), ^{
+        RCTExecuteOnMainQueue(^{
+          RCTAssertMainQueue();
+          RCTMountingManager *strongSelf = weakSelf;
+          if (strongSelf) {
+            [strongSelf initiateTransaction:*mountingCoordinator];
+          }
+        });
+      });
+      return;
+    }
+
+    RCTExecuteOnMainQueue(^{
+      RCTAssertMainQueue();
+      [self initiateTransaction:*mountingCoordinator];
+    });
+    return;
+  }
+
+  if (SpeculativePreDiff::tryClaimPreDiff(*mountingCoordinator)) {
+    SpeculativePreDiff::beginWakePreDiff(*mountingCoordinator);
+    _inFlightPreDiffCount.fetch_add(1, std::memory_order_acq_rel);
+    __weak RCTMountingManager *weakSelf = self;
+    const bool canSkipEmptyWake =
+        !SpeculativePreDiff::hasAnyActiveMountObservers() && !SpeculativePreDiff::hasPlatformMountObservers();
+    dispatch_async(RCTSpeculativeDiffQueue(), ^{
+      const bool shouldWakeMain = SpeculativePreDiff::preDiffLatestRevision(*mountingCoordinator, canSkipEmptyWake);
+      // Decrement in-flight wake count BEFORE enqueueing the MainQueue block so
+      // this wake never counts itself as a newer in-flight Pre-Diff below.
+      SpeculativePreDiff::finishWakePreDiff(*mountingCoordinator);
+      if (shouldWakeMain) {
+        RCTExecuteOnMainQueue(^{
+          RCTAssertMainQueue();
+          RCTMountingManager *strongSelf = weakSelf;
+          if (!strongSelf) {
+            return;
+          }
+          // If JS pushed a newer revision (N+1) while this wake (N) waited on
+          // MainQueue, and a newer Main-waking Pre-Diff for N+1 is already in
+          // flight on DiffQueue, yield up to 2 consecutive wakes to coalesce.
+          if (SpeculativePreDiff::isActivelyScrolling() && strongSelf->_consecutivePreDiffYields < 2 &&
+              SpeculativePreDiff::hasInFlightWakePreDiff(*mountingCoordinator) &&
+              SpeculativePreDiff::needsPreDiff(*mountingCoordinator)) {
+            strongSelf->_consecutivePreDiffYields++;
+            return;
+          }
+          [strongSelf initiateTransaction:*mountingCoordinator];
+        });
+      }
+      RCTMountingManager *strongSelf = weakSelf;
+      if (strongSelf) {
+        strongSelf->_inFlightPreDiffCount.fetch_sub(1, std::memory_order_acq_rel);
+      }
+    });
+  }
 }
 
 - (void)dispatchCommand:(ReactTag)reactTag commandName:(NSString *)commandName args:(NSArray *)args
@@ -215,6 +293,21 @@ static void RCTPerformMountInstructions(
     // * No need to do a thread jump;
     // * No need to allocate a block.
     [self synchronouslyDispatchCommandOnUIThread:reactTag commandName:commandName args:args];
+    return;
+  }
+
+  if (_inFlightPreDiffCount.load(std::memory_order_acquire) > 0) {
+    __weak RCTMountingManager *weakSelf = self;
+    NSString *cmdCopy = [commandName copy];
+    NSArray *argsCopy = [args copy];
+    dispatch_async(RCTSpeculativeDiffQueue(), ^{
+      RCTExecuteOnMainQueue(^{
+        RCTMountingManager *strongSelf = weakSelf;
+        if (strongSelf) {
+          [strongSelf synchronouslyDispatchCommandOnUIThread:reactTag commandName:cmdCopy args:argsCopy];
+        }
+      });
+    });
     return;
   }
 
@@ -233,6 +326,20 @@ static void RCTPerformMountInstructions(
     return;
   }
 
+  if (_inFlightPreDiffCount.load(std::memory_order_acquire) > 0) {
+    __weak RCTMountingManager *weakSelf = self;
+    NSString *eventTypeCopy = [eventType copy];
+    dispatch_async(RCTSpeculativeDiffQueue(), ^{
+      RCTExecuteOnMainQueue(^{
+        RCTMountingManager *strongSelf = weakSelf;
+        if (strongSelf) {
+          [strongSelf synchronouslyDispatchAccessbilityEventOnUIThread:reactTag eventType:eventTypeCopy];
+        }
+      });
+    });
+    return;
+  }
+
   RCTExecuteOnMainQueue(^{
     [self synchronouslyDispatchAccessbilityEventOnUIThread:reactTag eventType:eventType];
   });
@@ -242,6 +349,7 @@ static void RCTPerformMountInstructions(
 {
   TraceSection s("-[RCTMountingManager initiateTransaction:]");
   RCTAssertMainQueue();
+  _consecutivePreDiffYields = 0;
 
   if (_transactionInFlight) {
     _followUpTransactionRequired = YES;
