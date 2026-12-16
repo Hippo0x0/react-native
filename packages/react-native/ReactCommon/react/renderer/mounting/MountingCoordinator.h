@@ -9,9 +9,11 @@
 
 #include <react/cxxstableapi/FrameworksGuard.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <optional>
+#include <shared_mutex>
 
 #include <React/RendererCore.h>
 #include <react/renderer/mounting/Differentiator.h>
@@ -111,6 +113,7 @@ class MountingCoordinator final {
  private:
   friend class ShadowTree;
   friend class MountingCoordinatorTest;
+  friend struct SpeculativePreDiff;
 
   void push(ShadowTreeRevision revision) const;
 
@@ -136,6 +139,17 @@ class MountingCoordinator final {
   mutable std::vector<std::weak_ptr<const MountingOverrideDelegate>> mountingOverrideDelegates_;
 
   TelemetryController telemetryController_;
+
+  struct PreDiffCache {
+    ShadowTreeRevision::Number baseRevisionNumber{-1};
+    ShadowTreeRevision::Number targetRevisionNumber{-1};
+    ShadowViewMutation::List mutations{};
+  };
+  mutable std::shared_mutex revokeMutex_;
+  mutable std::atomic<bool> revoked_{false};
+  mutable std::atomic<bool> preDiffScheduled_{false};
+  mutable std::atomic<uint32_t> inFlightWakePreDiffs_{0};
+  mutable std::optional<PreDiffCache> preDiffCache_{};
 
 #ifdef RN_SHADOW_TREE_INTROSPECTION
   mutable StubViewTree stubViewTree_; // Protected by `mutex_`.

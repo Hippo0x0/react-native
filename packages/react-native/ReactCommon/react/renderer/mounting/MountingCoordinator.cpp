@@ -11,7 +11,9 @@
 #include <react/debug/react_native_assert.h>
 #include <react/featureflags/ReactNativeFeatureFlags.h>
 #include <react/renderer/mounting/ShadowViewMutation.h>
+#include <react/renderer/mounting/SpeculativePreDiff.h>
 #include <react/utils/LowPriorityExecutor.h>
+#include <chrono>
 #include <condition_variable>
 #include "updateMountedFlag.h"
 
@@ -21,6 +23,35 @@
 #endif
 
 namespace facebook::react {
+
+namespace {
+
+std::atomic<int> gActiveScrollingCount{0};
+std::atomic<uint64_t> gLastScrollActivityNs{0};
+constexpr uint64_t kScrollActivityWindowNs = 450ULL * 1000ULL * 1000ULL; // 450ms
+
+inline uint64_t monotonicNowNs() noexcept {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+struct DeferredRevisionCleanup {
+  std::optional<ShadowTreeRevision> revision;
+  ~DeferredRevisionCleanup() {
+    if (!revision.has_value()) {
+      return;
+    }
+    if (ReactNativeFeatureFlags::enableDestroyShadowTreeRevisionAsync() ||
+        SpeculativePreDiff::isActivelyScrolling()) {
+      LowPriorityExecutor::execute(
+          [toDelete = std::move(*revision)]() mutable {});
+    }
+  }
+};
+
+} // namespace
 
 MountingCoordinator::MountingCoordinator(const ShadowTreeRevision& baseRevision)
     : surfaceId_(baseRevision.rootShadowNode->getSurfaceId()),
@@ -37,6 +68,7 @@ SurfaceId MountingCoordinator::getSurfaceId() const {
 }
 
 void MountingCoordinator::push(ShadowTreeRevision revision) const {
+  DeferredRevisionCleanup deferredDestroy;
   {
     std::scoped_lock lock(mutex_);
 
@@ -44,6 +76,7 @@ void MountingCoordinator::push(ShadowTreeRevision revision) const {
     // already have diffed a newer revision, even when lastRevision_ is empty.
     // Never recreate removed views by diffing backwards from that newer base.
     if (revision.number < baseRevision_.number) {
+      deferredDestroy.revision = std::move(revision);
       return;
     }
 
@@ -51,7 +84,12 @@ void MountingCoordinator::push(ShadowTreeRevision revision) const {
         !lastRevision_.has_value() || revision.number != lastRevision_->number);
 
     if (!lastRevision_.has_value() || lastRevision_->number < revision.number) {
+      if (lastRevision_.has_value()) {
+        deferredDestroy.revision = std::move(*lastRevision_);
+      }
       lastRevision_ = std::move(revision);
+    } else {
+      deferredDestroy.revision = std::move(revision);
     }
   }
 
@@ -59,6 +97,8 @@ void MountingCoordinator::push(ShadowTreeRevision revision) const {
 }
 
 void MountingCoordinator::revoke() const {
+  revoked_.store(true, std::memory_order_release);
+  std::unique_lock<std::shared_mutex> revokeLock(revokeMutex_);
   std::scoped_lock lock(mutex_);
   // We have two goals here.
   // 1. We need to stop retaining `ShadowNode`s to not prolong their lifetime
@@ -66,6 +106,8 @@ void MountingCoordinator::revoke() const {
   // 2. A possible call to `pullTransaction()` should return empty optional.
   baseRevision_.rootShadowNode.reset();
   lastRevision_.reset();
+  preDiffCache_.reset();
+  preDiffScheduled_.store(false, std::memory_order_seq_cst);
 }
 
 bool MountingCoordinator::waitForTransaction(
@@ -79,6 +121,7 @@ std::optional<MountingTransaction> MountingCoordinator::pullTransaction(
     bool willPerformAsynchronously) const {
   TraceSection section("MountingCoordinator::pullTransaction");
 
+  DeferredRevisionCleanup deferredDestroy;
   std::scoped_lock lock(mutex_);
 
   auto transaction = std::optional<MountingTransaction>{};
@@ -91,8 +134,17 @@ std::optional<MountingTransaction> MountingCoordinator::pullTransaction(
 
     telemetry.willDiff();
 
-    auto mutations = calculateShadowViewMutations(
-        *baseRevision_.rootShadowNode, *lastRevision_->rootShadowNode);
+    ShadowViewMutation::List mutations;
+    if (preDiffCache_.has_value() &&
+        preDiffCache_->baseRevisionNumber == baseRevision_.number &&
+        preDiffCache_->targetRevisionNumber == lastRevision_->number) {
+      mutations = std::move(preDiffCache_->mutations);
+      preDiffCache_.reset();
+    } else {
+      preDiffCache_.reset();
+      mutations = calculateShadowViewMutations(
+          *baseRevision_.rootShadowNode, *lastRevision_->rootShadowNode);
+    }
 
     telemetry.didDiff();
 
@@ -184,8 +236,8 @@ std::optional<MountingTransaction> MountingCoordinator::pullTransaction(
 #endif
 
   if (lastRevision_.has_value()) {
-    if (ReactNativeFeatureFlags::enableDestroyShadowTreeRevisionAsync()) {
-      LowPriorityExecutor::execute([toDelete = std::move(baseRevision_)]() {});
+    if (baseRevision_.rootShadowNode) {
+      deferredDestroy.revision = std::move(baseRevision_);
     }
     baseRevision_ = std::move(*lastRevision_);
     lastRevision_.reset();
@@ -219,6 +271,165 @@ void MountingCoordinator::setMountingOverrideDelegate(
   std::scoped_lock lock(mutex_);
   mountingOverrideDelegates_.insert(
       mountingOverrideDelegates_.end(), std::move(delegate));
+}
+
+void SpeculativePreDiff::setScrollingActiveDelta(int delta) noexcept {
+  int prev = gActiveScrollingCount.fetch_add(delta, std::memory_order_acq_rel);
+  if (prev + delta < 0) {
+    gActiveScrollingCount.store(0, std::memory_order_release);
+  }
+  if (delta > 0) {
+    gLastScrollActivityNs.store(monotonicNowNs(), std::memory_order_release);
+  }
+}
+
+void SpeculativePreDiff::noteScrollActivity() noexcept {
+  gLastScrollActivityNs.store(monotonicNowNs(), std::memory_order_release);
+}
+
+bool SpeculativePreDiff::isActivelyScrolling() noexcept {
+  if (gActiveScrollingCount.load(std::memory_order_acquire) > 0) {
+    return true;
+  }
+  const uint64_t lastNs = gLastScrollActivityNs.load(std::memory_order_acquire);
+  if (lastNs == 0) {
+    return false;
+  }
+  const uint64_t nowNs = monotonicNowNs();
+  return nowNs >= lastNs && (nowNs - lastNs) < kScrollActivityWindowNs;
+}
+
+bool SpeculativePreDiff::tryClaimPreDiff(
+    const MountingCoordinator& coordinator) noexcept {
+  if (coordinator.revoked_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  return !coordinator.preDiffScheduled_.exchange(
+      true, std::memory_order_seq_cst);
+}
+
+void SpeculativePreDiff::beginWakePreDiff(
+    const MountingCoordinator& coordinator) noexcept {
+  coordinator.inFlightWakePreDiffs_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void SpeculativePreDiff::finishWakePreDiff(
+    const MountingCoordinator& coordinator) noexcept {
+  coordinator.inFlightWakePreDiffs_.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+bool SpeculativePreDiff::hasInFlightWakePreDiff(
+    const MountingCoordinator& coordinator) noexcept {
+  return coordinator.inFlightWakePreDiffs_.load(std::memory_order_acquire) > 0;
+}
+
+bool SpeculativePreDiff::needsPreDiff(
+    const MountingCoordinator& coordinator) noexcept {
+  if (coordinator.revoked_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  std::scoped_lock lock(coordinator.mutex_);
+  if (!coordinator.lastRevision_.has_value() ||
+      !coordinator.baseRevision_.rootShadowNode) {
+    return false;
+  }
+  if (coordinator.preDiffCache_.has_value() &&
+      coordinator.preDiffCache_->baseRevisionNumber ==
+          coordinator.baseRevision_.number &&
+      coordinator.preDiffCache_->targetRevisionNumber ==
+          coordinator.lastRevision_->number) {
+    return false;
+  }
+  return true;
+}
+
+bool SpeculativePreDiff::preDiffLatestRevision(
+    const MountingCoordinator& coordinator,
+    bool canSkipEmptyWake) {
+  auto& scheduledFlag = coordinator.preDiffScheduled_;
+  std::shared_lock<std::shared_mutex> revokeLock(
+      coordinator.revokeMutex_, std::try_to_lock);
+  if (!revokeLock.owns_lock() ||
+      coordinator.revoked_.load(std::memory_order_acquire)) {
+    scheduledFlag.store(false, std::memory_order_seq_cst);
+    return false;
+  }
+
+  TraceSection section("SpeculativePreDiff::preDiffLatestRevision");
+
+  std::shared_ptr<const RootShadowNode> snapBase;
+  std::shared_ptr<const RootShadowNode> snapTarget;
+  ShadowTreeRevision::Number baseNum = -1;
+  ShadowTreeRevision::Number targetNum = -1;
+  {
+    std::scoped_lock lock(coordinator.mutex_);
+    // Clear scheduled flag inside mutex_ BEFORE reading lastRevision_ so any
+    // subsequent push() + tryClaimPreDiff() is strictly ordered after this
+    // snapshot.
+    scheduledFlag.store(false, std::memory_order_seq_cst);
+    if (!coordinator.lastRevision_.has_value() ||
+        !coordinator.baseRevision_.rootShadowNode) {
+      return false;
+    }
+    baseNum = coordinator.baseRevision_.number;
+    targetNum = coordinator.lastRevision_->number;
+    if (coordinator.preDiffCache_.has_value() &&
+        coordinator.preDiffCache_->baseRevisionNumber == baseNum &&
+        coordinator.preDiffCache_->targetRevisionNumber == targetNum) {
+      return true;
+    }
+    for (const auto& delegate : coordinator.mountingOverrideDelegates_) {
+      auto d = delegate.lock();
+      if (d && d->shouldOverridePullTransaction()) {
+        return true;
+      }
+    }
+    snapBase = coordinator.baseRevision_.rootShadowNode;
+    snapTarget = coordinator.lastRevision_->rootShadowNode;
+  }
+
+  if (!snapBase || !snapTarget) {
+    return true;
+  }
+
+  auto mutations = calculateShadowViewMutations(*snapBase, *snapTarget);
+
+  DeferredRevisionCleanup deferredDestroy;
+  {
+    std::scoped_lock lock(coordinator.mutex_);
+    if (coordinator.revoked_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (coordinator.lastRevision_.has_value() &&
+        coordinator.baseRevision_.number == baseNum &&
+        coordinator.lastRevision_->number == targetNum) {
+#ifndef RN_SHADOW_TREE_INTROSPECTION
+      if (canSkipEmptyWake && mutations.empty()) {
+        bool hasOverride = false;
+        for (const auto& delegate : coordinator.mountingOverrideDelegates_) {
+          auto d = delegate.lock();
+          if (d && d->shouldOverridePullTransaction()) {
+            hasOverride = true;
+            break;
+          }
+        }
+        if (!hasOverride) {
+          coordinator.number_++;
+          if (coordinator.baseRevision_.rootShadowNode) {
+            deferredDestroy.revision = std::move(coordinator.baseRevision_);
+          }
+          coordinator.baseRevision_ = std::move(*coordinator.lastRevision_);
+          coordinator.lastRevision_.reset();
+          coordinator.preDiffCache_.reset();
+          return false;
+        }
+      }
+#endif
+      coordinator.preDiffCache_ = MountingCoordinator::PreDiffCache{
+          baseNum, targetNum, std::move(mutations)};
+    }
+  }
+  return true;
 }
 
 } // namespace facebook::react

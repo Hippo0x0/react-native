@@ -194,6 +194,7 @@ void EventPerformanceLogger::dispatchPendingEventTimingEntries(
       // We'll wait for mount to report the event
       entry.isWaitingForMount = true;
       entry.taskEndTime = taskEndTime;
+      waitingForMountCount_.fetch_add(1, std::memory_order_acq_rel);
       ++it;
     } else {
       react_native_assert(
@@ -219,6 +220,9 @@ void EventPerformanceLogger::dispatchPendingEventTimingEntries(
 void EventPerformanceLogger::shadowTreeDidMount(
     const RootShadowNode::Shared& rootShadowNode,
     HighResTimeStamp mountTime) noexcept {
+  if (waitingForMountCount_.load(std::memory_order_acquire) == 0) {
+    return;
+  }
   auto performanceEntryReporter = performanceEntryReporter_.lock();
   if (performanceEntryReporter == nullptr) {
     return;
@@ -244,6 +248,7 @@ void EventPerformanceLogger::shadowTreeDidMount(
           entry.processingEndTime.value(),
           entry.taskEndTime.value(),
           entry.interactionId);
+      waitingForMountCount_.fetch_sub(1, std::memory_order_acq_rel);
       it = eventsInFlight_.erase(it);
     } else {
       ++it;
