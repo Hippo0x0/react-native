@@ -13,6 +13,7 @@
 #import <React/RCTCxxConvert.h>
 #import <React/RCTManagedPointer.h>
 #import <React/RCTModuleMethod.h>
+#import <React/RCTUtils+Internal.h>
 #import <React/RCTUtils.h>
 #import <ReactCommon/CallInvoker.h>
 #import <ReactCommon/TurboModule.h>
@@ -585,7 +586,10 @@ ObjCTurboModule::createPromise(jsi::Runtime &runtime, const std::string &methodN
                 return;
               }
 
-              NSDictionary *jsErrorDetails = RCTJSErrorFromCodeMessageAndNSError(code, message, error);
+              // Skip synchronous `[NSThread callStackSymbols]` (`dladdr`) symbolication
+              // on TurboModule promise rejection to avoid stalling the caller/JS thread.
+              NSDictionary *jsErrorDetails =
+                  RCTJSErrorFromCodeMessageAndNSErrorIgnoreCallStack(code, message, error, YES);
               localReject->call([jsErrorDetails](jsi::Runtime &rt, jsi::Function &jsFunction) {
                 jsFunction.call(rt, convertJSErrorDetailsToJSRuntimeError(rt, jsErrorDetails));
               });

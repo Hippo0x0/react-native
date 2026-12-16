@@ -6,6 +6,7 @@
  */
 
 #import "RCTUtils.h"
+#import "RCTUtils+Internal.h"
 
 #import <dlfcn.h>
 #import <mach/mach_time.h>
@@ -552,8 +553,17 @@ NSDictionary<NSString *, id> *RCTJSErrorFromNSError(NSError *error)
 NSDictionary<NSString *, id> *
 RCTJSErrorFromCodeMessageAndNSError(NSString *code, NSString *message, NSError *__nullable error)
 {
+  return RCTJSErrorFromCodeMessageAndNSErrorIgnoreCallStack(code, message, error, NO);
+}
+
+NSDictionary<NSString *, id> *RCTJSErrorFromCodeMessageAndNSErrorIgnoreCallStack(
+    NSString *code,
+    NSString *message,
+    NSError *__nullable error,
+    BOOL ignoreCallStack)
+{
   NSString *errorMessage;
-  NSArray<NSString *> *stackTrace = [NSThread callStackSymbols];
+  NSArray<NSString *> *stackTrace = ignoreCallStack ? @[] : [NSThread callStackSymbols];
   NSMutableDictionary *userInfo;
   NSMutableDictionary<NSString *, id> *errorInfo = [NSMutableDictionary dictionaryWithObject:stackTrace
                                                                                       forKey:@"nativeStackIOS"];
@@ -566,8 +576,8 @@ RCTJSErrorFromCodeMessageAndNSError(NSString *code, NSString *message, NSError *
       if (userInfo != nil && userInfo[NSUnderlyingErrorKey] != nil) {
         NSError *underlyingError = error.userInfo[NSUnderlyingErrorKey];
         NSString *underlyingCode = [NSString stringWithFormat:@"%d", (int)underlyingError.code];
-        userInfo[NSUnderlyingErrorKey] =
-            RCTJSErrorFromCodeMessageAndNSError(underlyingCode, @"underlying error", underlyingError);
+        userInfo[NSUnderlyingErrorKey] = RCTJSErrorFromCodeMessageAndNSErrorIgnoreCallStack(
+            underlyingCode, @"underlying error", underlyingError, ignoreCallStack);
       }
     }
   } else {
