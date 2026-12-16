@@ -6,6 +6,7 @@
  */
 
 #import "RCTViewComponentView.h"
+#import "RCTViewComponentView+Internal.h"
 #import <React/RCTSurfaceHostingProxyRootView.h>
 
 #import <CoreGraphics/CoreGraphics.h>
@@ -141,7 +142,6 @@ static BOOL RCTViewIsInteractiveAccessibilityElement(UIView *view, const ViewPro
 {
   if (self = [super initWithFrame:frame]) {
     _props = ViewShadowNode::defaultSharedProps();
-    _reactSubviews = [NSMutableArray new];
 #if !TARGET_OS_TV
     self.multipleTouchEnabled = YES;
 #endif
@@ -149,6 +149,13 @@ static BOOL RCTViewIsInteractiveAccessibilityElement(UIView *view, const ViewPro
     _removeClippedSubviews = NO;
   }
   return self;
+}
+
+- (BOOL)hasDecorationSublayers
+{
+  return _backgroundColorLayer != nil || _borderLayer != nil || _outlineLayer != nil || _filterLayer != nil ||
+      _containerView != nil || _swiftUIWrapper != nil || _backgroundImageLayers.count > 0 ||
+      _boxShadowLayers.count > 0;
 }
 
 - (facebook::react::Props::Shared)props
@@ -237,6 +244,9 @@ static BOOL RCTLayerTransformCollapsesAxis(CALayer *layer)
       @([childComponentView.superview tag]));
 
   if (_removeClippedSubviews) {
+    if (!_reactSubviews) {
+      _reactSubviews = [NSMutableArray new];
+    }
     [_reactSubviews insertObject:childComponentView atIndex:index];
   } else {
     [self.currentContainerView insertSubview:childComponentView atIndex:index];
@@ -293,6 +303,8 @@ static BOOL RCTLayerTransformCollapsesAxis(CALayer *layer)
         @(_reactSubviews.count));
     if (self.currentContainerView.subviews.count > 0) {
       _reactSubviews = [NSMutableArray arrayWithArray:self.currentContainerView.subviews];
+    } else if (!_reactSubviews) {
+      _reactSubviews = [NSMutableArray new];
     }
   } else {
     // Toggled OFF: re-mount all children in the correct order, then clear the tracking array.
@@ -301,7 +313,7 @@ static BOOL RCTLayerTransformCollapsesAxis(CALayer *layer)
     for (UIView *view in _reactSubviews) {
       [self.currentContainerView addSubview:view];
     }
-    [_reactSubviews removeAllObjects];
+    _reactSubviews = nil;
   }
 }
 
@@ -912,7 +924,7 @@ static BOOL RCTEdgeInsetsEqualWithThreshold(UIEdgeInsets lhs, UIEdgeInsets rhs, 
   _eventEmitter.reset();
   _isJSResponder = NO;
   _removeClippedSubviews = NO;
-  _reactSubviews = [NSMutableArray new];
+  _reactSubviews = nil;
   _layoutMetrics = EmptyLayoutMetrics;
 }
 
