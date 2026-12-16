@@ -20,12 +20,14 @@
 #import <react/renderer/components/scrollview/ScrollViewProps.h>
 #import <react/renderer/components/scrollview/ScrollViewState.h>
 #import <react/renderer/components/scrollview/conversions.h>
+#import <react/renderer/mounting/SpeculativePreDiff.h>
 
 #import "RCTConversions.h"
 #import "RCTCustomPullToRefreshViewProtocol.h"
 #import "RCTEnhancedScrollView.h"
 #import "RCTFabricComponentsPlugins.h"
 #import "RCTScrollContentViewComponentView.h"
+#import "RCTViewComponentView+Internal.h"
 #import "RCTVirtualViewContainerState.h"
 
 using namespace facebook::react;
@@ -137,6 +139,8 @@ static CGFloat RCTWindowSafeAreaContentInset(CGFloat contentInset, CGFloat windo
   // This helps to only update state from `scrollViewDidScroll` in case
   // some other part of the system scrolls scroll view.
   BOOL _isUserTriggeredScrolling;
+  BOOL _isTrackedAsScrolling;
+  CGPoint _lastObservedScrollOffset;
   // Whether an animated programmatic scroll has dispatched `onMomentumScrollBegin` and still owes
   // its `onMomentumScrollEnd`.
   BOOL _isProgrammaticScrollAnimating;
@@ -205,8 +209,18 @@ static CGFloat RCTWindowSafeAreaContentInset(CGFloat contentInset, CGFloat windo
   return self;
 }
 
+- (void)_setTrackedAsScrolling:(BOOL)scrolling
+{
+  if (_isTrackedAsScrolling == scrolling) {
+    return;
+  }
+  _isTrackedAsScrolling = scrolling;
+  SpeculativePreDiff::setScrollingActiveDelta(scrolling ? 1 : -1);
+}
+
 - (void)dealloc
 {
+  [self _setTrackedAsScrolling:NO];
   // Removing all delegates from the splitter nils the actual delegate which prevents a crash on UIScrollView
   // deallocation.
   [self.scrollViewDelegateSplitter removeAllDelegates];
@@ -328,7 +342,9 @@ static inline UIViewAnimationOptions animationOptionsWithCurve(UIViewAnimationCu
 - (void)mountingTransactionWillMount:(const facebook::react::MountingTransaction &)transaction
                 withSurfaceTelemetry:(const facebook::react::SurfaceTelemetry &)surfaceTelemetry
 {
-  [self _prepareForMaintainVisibleScrollPosition];
+  if (_props && static_cast<const ScrollViewProps &>(*_props).maintainVisibleContentPosition.has_value()) {
+    [self _prepareForMaintainVisibleScrollPosition];
+  }
 }
 
 - (void)mountingTransactionDidMount:(const MountingTransaction &)transaction
@@ -337,8 +353,27 @@ static inline UIViewAnimationOptions animationOptionsWithCurve(UIViewAnimationCu
   // Adjust before clipping: clipping at the stale offset would detach an
   // anchor that a large prepend pushed out of view, and the adjustment bails
   // on a detached anchor.
-  [self _adjustForMaintainVisibleContentPosition];
-  [self _remountChildren];
+  if (_props && static_cast<const ScrollViewProps &>(*_props).maintainVisibleContentPosition.has_value()) {
+    [self _adjustForMaintainVisibleContentPosition];
+  }
+
+  // Avoid unconditional O(N) `_remountChildren` subtree walk on pure prop/state
+  // transactions or when no view in the hierarchy enables `removeClippedSubviews`.
+  if (!ReactNativeFeatureFlags::enableViewCulling() && [RCTViewComponentView hasAnyRemoveClippedSubviewsView]) {
+    BOOL hasStructuralMutation = NO;
+    for (const auto &mutation : transaction.getMutations()) {
+      if (mutation.type == ShadowViewMutation::Create || mutation.type == ShadowViewMutation::Delete ||
+          mutation.type == ShadowViewMutation::Insert || mutation.type == ShadowViewMutation::Remove) {
+        hasStructuralMutation = YES;
+        break;
+      }
+    }
+    if (hasStructuralMutation) {
+      [self _remountChildren];
+    } else {
+      [self _remountChildrenIfNeeded];
+    }
+  }
 }
 
 #pragma mark - RCTComponentViewProtocol
@@ -746,6 +781,20 @@ static inline UIViewAnimationOptions animationOptionsWithCurve(UIViewAnimationCu
   return [super focusItemsInRect:rect];
 }
 
+- (BOOL)_shouldUpdateStateDuringScroll
+{
+  if (ReactNativeFeatureFlags::enableViewCulling() ||
+      ReactNativeFeatureFlags::enableImmediateUpdateModeForContentOffsetChanges() ||
+      _virtualViewContainerState != nil || SpeculativePreDiff::hasAnyActiveMountObservers() ||
+      _isAccessibilityAPIUsed || UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning()) {
+    return YES;
+  }
+  if (_props && static_cast<const ScrollViewProps &>(*_props).maintainVisibleContentPosition.has_value()) {
+    return YES;
+  }
+  return NO;
+}
+
 - (void)_updateStateWithContentOffset
 {
   if (!_state) {
@@ -805,6 +854,8 @@ static inline UIViewAnimationOptions animationOptionsWithCurve(UIViewAnimationCu
   _shouldUpdateContentInsetAdjustmentBehavior = YES;
   _automaticallyAdjustKeyboardInsets = NO;
   _isUserTriggeredScrolling = NO;
+  [self _setTrackedAsScrolling:NO];
+  _lastObservedScrollOffset = CGPointZero;
   _isProgrammaticScrollAnimating = NO;
   _programmaticScrollGeneration++;
   CGRect oldFrame = self.frame;
@@ -849,9 +900,20 @@ static inline UIViewAnimationOptions animationOptionsWithCurve(UIViewAnimationCu
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView
 {
+  if (scrollView.window != nil) {
+    CGPoint curOffset = scrollView.contentOffset;
+    if (std::abs(curOffset.x - _lastObservedScrollOffset.x) > 0.5 ||
+        std::abs(curOffset.y - _lastObservedScrollOffset.y) > 0.5) {
+      _lastObservedScrollOffset = curOffset;
+      SpeculativePreDiff::noteScrollActivity();
+    }
+  }
+
   auto scrollMetrics = [self _scrollViewMetrics];
 
-  [self _updateStateWithContentOffset];
+  if ([self _shouldUpdateStateDuringScroll]) {
+    [self _updateStateWithContentOffset];
+  }
 
   NSTimeInterval now = CACurrentMediaTime();
   if ((_lastScrollEventDispatchTime == 0) || (now - _lastScrollEventDispatchTime > _scrollEventThrottle)) {
@@ -890,6 +952,7 @@ static inline UIViewAnimationOptions animationOptionsWithCurve(UIViewAnimationCu
 
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView
 {
+  [self _setTrackedAsScrolling:YES];
   [self _cancelTouchesUnderScrollViewJSResponder];
   [self _forceDispatchNextScrollEvent];
 
@@ -910,6 +973,9 @@ static inline UIViewAnimationOptions animationOptionsWithCurve(UIViewAnimationCu
 
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate
 {
+  if (!decelerate) {
+    [self _setTrackedAsScrolling:NO];
+  }
   [self _forceDispatchNextScrollEvent];
 
   if (!_eventEmitter) {
@@ -939,6 +1005,7 @@ static inline UIViewAnimationOptions animationOptionsWithCurve(UIViewAnimationCu
 
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView
 {
+  [self _setTrackedAsScrolling:NO];
   [self _forceDispatchNextScrollEvent];
 
   if (!_eventEmitter) {
@@ -962,6 +1029,7 @@ static inline UIViewAnimationOptions animationOptionsWithCurve(UIViewAnimationCu
   [super didMoveToWindow];
 
   if (!self.window) {
+    [self _setTrackedAsScrolling:NO];
     // The view is being removed, ensure that the scroll end event is dispatched
     [self _handleScrollEndIfNeeded];
   }
@@ -1170,7 +1238,7 @@ static inline UIViewAnimationOptions animationOptionsWithCurve(UIViewAnimationCu
 
 - (void)_remountChildrenIfNeeded
 {
-  if (ReactNativeFeatureFlags::enableViewCulling()) {
+  if (ReactNativeFeatureFlags::enableViewCulling() || ![RCTViewComponentView hasAnyRemoveClippedSubviewsView]) {
     return;
   }
 
@@ -1188,7 +1256,7 @@ static inline UIViewAnimationOptions animationOptionsWithCurve(UIViewAnimationCu
 
 - (void)_remountChildren
 {
-  if (ReactNativeFeatureFlags::enableViewCulling()) {
+  if (ReactNativeFeatureFlags::enableViewCulling() || ![RCTViewComponentView hasAnyRemoveClippedSubviewsView]) {
     return;
   }
 

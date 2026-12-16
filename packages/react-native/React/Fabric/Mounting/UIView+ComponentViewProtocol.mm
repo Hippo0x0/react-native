@@ -163,12 +163,17 @@ using namespace facebook::react;
 
 - (void)updateClippedSubviewsWithClipRect:(CGRect)clipRect relativeToView:(UIView *)clipView
 {
+  NSArray<UIView *> *subviews = self.subviews;
+  if (subviews.count == 0) {
+    return;
+  }
+
   clipRect = [clipView convertRect:clipRect toView:self];
 
   // Normal views don't support unmounting, so all
   // this does is forward message to our subviews,
   // in case any of those do support it
-  for (UIView *subview in self.subviews) {
+  for (UIView *subview in subviews) {
     [subview updateClippedSubviewsWithClipRect:clipRect relativeToView:self];
   }
 }

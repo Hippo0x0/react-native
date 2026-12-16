@@ -12,6 +12,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#include <atomic>
 #import <algorithm>
 #import <ranges>
 #import <string_view>
@@ -156,6 +157,31 @@ static BOOL RCTViewIsInteractiveAccessibilityElement(UIView *view, const ViewPro
   return _backgroundColorLayer != nil || _borderLayer != nil || _outlineLayer != nil || _filterLayer != nil ||
       _containerView != nil || _swiftUIWrapper != nil || _backgroundImageLayers.count > 0 ||
       _boxShadowLayers.count > 0;
+}
+
+static std::atomic<int32_t> gActiveRemoveClippedSubviewsViewCount{0};
+
++ (BOOL)hasAnyRemoveClippedSubviewsView
+{
+  return gActiveRemoveClippedSubviewsViewCount.load(std::memory_order_acquire) > 0;
+}
+
+- (void)_setRemoveClippedSubviewsTracked:(BOOL)enabled
+{
+  if (_removeClippedSubviews == enabled) {
+    return;
+  }
+  _removeClippedSubviews = enabled;
+  int32_t delta = enabled ? 1 : -1;
+  int32_t prev = gActiveRemoveClippedSubviewsViewCount.fetch_add(delta, std::memory_order_acq_rel);
+  if (prev + delta < 0) {
+    gActiveRemoveClippedSubviewsViewCount.store(0, std::memory_order_release);
+  }
+}
+
+- (void)dealloc
+{
+  [self _setRemoveClippedSubviewsTracked:NO];
 }
 
 - (facebook::react::Props::Shared)props
@@ -386,7 +412,7 @@ static BOOL RCTLayerTransformCollapsesAxis(CALayer *layer)
     // Compare against the current state, not `_props`: `prepareForRecycle` resets
     // `_removeClippedSubviews` but keeps `_props`.
     if (_removeClippedSubviews != newViewProps.removeClippedSubviews) {
-      _removeClippedSubviews = newViewProps.removeClippedSubviews;
+      [self _setRemoveClippedSubviewsTracked:newViewProps.removeClippedSubviews];
       [self _updateRemoveClippedSubviewsState];
     }
   }
@@ -923,7 +949,7 @@ static BOOL RCTEdgeInsetsEqualWithThreshold(UIEdgeInsets lhs, UIEdgeInsets rhs, 
   _propKeysManagedByAnimated_DO_NOT_USE_THIS_IS_BROKEN = nil;
   _eventEmitter.reset();
   _isJSResponder = NO;
-  _removeClippedSubviews = NO;
+  [self _setRemoveClippedSubviewsTracked:NO];
   _reactSubviews = nil;
   _layoutMetrics = EmptyLayoutMetrics;
 }

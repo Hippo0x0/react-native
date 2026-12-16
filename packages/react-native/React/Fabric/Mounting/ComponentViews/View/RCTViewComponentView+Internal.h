@@ -11,6 +11,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface RCTViewComponentView (Internal)
 
++ (BOOL)hasAnyRemoveClippedSubviewsView;
 - (BOOL)hasDecorationSublayers;
 
 @end
